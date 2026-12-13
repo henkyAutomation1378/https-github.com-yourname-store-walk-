@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Store Walk</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--ink:#1d2330;--muted:#6b7280;--brand:#1f5eff;--line:#e5e7eb}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{background:var(--ink);color:#fff;padding:14px 16px;position:sticky;top:0;z-index:5}
+header a{color:#fff;text-decoration:none;font-weight:600;font-size:17px}
+main{max-width:760px;margin:0 auto;padding:16px}
+h2,h3{margin:12px 0 8px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+input,textarea{width:100%;padding:10px;border:1px solid #cfd4dc;border-radius:8px;font:inherit;background:#fff}
+input[type=checkbox]{width:auto}
+input[type=file]{padding:6px}
+textarea{min-height:70px;resize:vertical}
+button{font:inherit;border:0;border-radius:8px;padding:10px 14px;background:var(--brand);color:#fff;cursor:pointer}
+button.ghost{background:#e8edf5;color:var(--ink)}
+button.danger{background:#dc2626}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grow{flex:1;min-width:140px}
+.thumbs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.thumbs img{width:96px;height:96px;object-fit:cover;border-radius:8px;border:1px solid var(--line)}
+.pill{font-size:12px;padding:3px 9px;border-radius:99px;background:#e8edf5;white-space:nowrap}
+.pill.done{background:#dcfce7;color:#166534}
+.pill.open{background:#fef3c7;color:#92400e}
+.pill.overdue{background:#fee2e2;color:#991b1b}
+.muted{color:var(--muted);font-size:13px}
+.link{color:var(--brand);text-decoration:none;font-weight:600}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{border-bottom:1px solid var(--line);padding:8px;text-align:left;vertical-align:top}
+td img{width:80px;height:80px;object-fit:cover;border-radius:6px;margin:2px}
+@media print{
+  header,.noprint{display:none!important}
+  body{background:#fff}
+  main{padding:0}
+  .card{border:0;padding:0;margin:0 0 12px}
+  tr{page-break-inside:avoid}
+  td img{width:90px;height:90px}
+}
+</style>
+</head>
+<body>
+<header><a href="#/">Store Walk</a></header>
+<main id="app">Loading…</main>
+
+<script>
+const app = document.getElementById('app');
+const $ = s => document.querySelector(s);
+let current = null;
+let saveTimer = null;
+
+const api = {
+  list: () => fetch('/api/walks').then(r => r.json()),
+  get: id => fetch('/api/walks/' + id).then(r => { if (!r.ok) throw new Error('Walk not found'); return r.json(); }),
+  save: w => fetch('/api/walks/' + w.id, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(w)
+  }).then(r => { if (!r.ok) throw new Error('Save failed (' + r.status + ')'); return r.json(); })
+};
+
+const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+const storeLink = () => `${location.origin}/#/store/${current.id}`;
+const setStatus = t => { const el = $('#status'); if (el) el.textContent = t; };
+
+// Shrink photos so they stay small enough to save
+function compress(file, max = 1024) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      const s = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * s);
+      c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/jpeg', 0.7));
+    };
+    img.onerror = () => reject(new Error('Could not read image'));
+    img.src = url;
+  });
+}
+
+async function compressAll(files) {
+  const out = [];
+  for (const f of files) {
+    try { out.push(await compress(f)); } catch (e) { console.warn(e); }
+  }
+  return out;
+}
+
+function route() {
+  app.onchange = null;
+  app.onclick = null;
+  const [view, id] = location.hash.replace(/^#\/?/, '').split('/');
+  if (view === 'walk') return editor(id);
+  if (view === 'store') return storeView(id);
+  if (view === 'report') return report(id);
+  return home();
+}
+window.addEventListener('hashchange', route);
+
+/* ---------- Home ---------- */
+async function home() {
+  app.innerHTML = `
+    <div class="card">
+      <h2 style="margin-top:0">Start a new store walk</h2>
+      <label>Store name</label><input id="n-store" placeholder="e.g. Westfield Parramatta">
+      <label>Store manager</label><input id="n-mgr">
+      <label>Regional manager</label><input id="n-rm" value="${esc(localStorage.getItem('rm') || '')}">
+      <label>Walk date</label><input id="n-date" type="date" value="${today()}">
+      <div class="row" style="margin-top:12px"><button id="n-go">Start walk</button></div>
+    </div>
+    <h2>Walks</h2>
+    <div id="list" class="muted">Loading…</div>`;
+
+  $('#n-go').onclick = async () => {
+    const storeName = $('#n-store').value.trim();
+    if (!storeName) return alert('Enter a store name');
+    const rm = $('#n-rm').value.trim();
+    localStorage.setItem('rm', rm);
+    const w = {
+      id: uid(), storeName,
+      managerName: $('#n-mgr').value.trim(),
+      rmName: rm,
+      date: $('#n-date').value,
+      status: 'draft',
+      findings: [],
+      createdAt: new Date().toISOString()
+    };
+    try { await api.save(w); location.hash = '#/walk/' + w.id; }
+    catch (e) { alert('Could not create walk: ' + e.message); }
+  };
+
+  try {
+    const walks = await api.list();
+    $('#list').innerHTML = walks.length ? walks.map(w => `
+      <div class="card">
+        <div class="row">
+          <div class="grow"><strong>${esc(w.storeName)}</strong>
+            <div class="muted">${esc(w.date)} · ${w.openCount} open of ${w.total} findings</div></div>
+          <span class="pill">${esc(w.status)}</span>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <a class="link" href="#/walk/${w.id}">Edit</a>
+          <a class="link" href="#/report/${w.id}">Report</a>
+          <a class="link" href="#/store/${w.id}">Store manager view</a>
+        </div>
+      </div>`).join('') : '<p class="muted">No walks yet.</p>';
+  } catch (e) {
+    $('#list').textContent = 'Could not load walks: ' + e.message;
+  }
+}
+
+/* ---------- Regional manager editor ---------- */
+function queueSave() {
+  setStatus('Saving…');
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flush, 400);
+}
+
+async function flush() {
+  clearTimeout(saveTimer);
+  setStatus('Saving…');
+  try { current = await api.save(current); setStatus('Saved'); }
+  catch (e) { setStatus('Save failed: ' + e.message); }
+}
+
+function findingCard(f, i) {
+  return `
+  <div class="card">
+    <div class="row">
+      <strong class="grow">#${i + 1}</strong>
+      <span class="pill ${f.done ? 'done' : 'open'}">${f.done ? 'Completed' : 'Open'}</span>
+    </div>
+    <div class="thumbs">${f.photos.map(p => `<img src="${p}" alt="Finding photo">`).join('')}</div>
+    <textarea data-f="comment" data-id="${f.id}">${esc(f.comment)}</textarea>
+    <div class="row">
+      <div class="grow"><label>Agreed owner</label><input value="${esc(f.owner)}" data-f="owner" data-id="${f.id}"></div>
+      <div class="grow"><label>Due date</label><input type="date" value="${esc(f.due)}" data-f="due" data-id="${f.id}"></div>
+    </div>
+    ${f.done ? `
+      <div class="muted" style="margin-top:10px">Store manager note: ${esc(f.storeNote) || '—'}</div>
+      <div class="thumbs">${f.fixPhotos.map(p => `<img src="${p}" alt="Fix photo">`).join('')}</div>` : ''}
+    <div class="row" style="margin-top:8px"><button class="danger" data-remove="${f.id}">Remove</button></div>
+  </div>`;
+}
+
+async function editor(id) {
+  let pending = { photos: [] };
+
+  try { current = await api.get(id); }
+  catch (e) { app.innerHTML = '<p>Walk not found.</p>'; return; }
+
+  app.onchange = e => {
+    const t = e.target;
+    if (t.dataset.meta) { current[t.dataset.meta] = t.value; queueSave(); }
+    else if (t.dataset.f) {
+      const f = current.findings.find(x => x.id === t.dataset.id);
+      if (f) { f[t.dataset.f] = t.value; queueSave(); }
+    }
+  };
+
+  app.onclick = e => {
+    const rid = e.target.dataset.remove;
+    if (rid && confirm('Remove this finding?')) {
+      current.findings = current.findings.filter(f => f.id !== rid);
+      queueSave();
+      draw();
+    }
+  };
+
+  function renderThumbs() {
+    const el = $('#f-thumbs');
+    if (el) el.innerHTML = pending.photos.map(p => `<img src="${p}" alt="">`).join('');
+  }
+
+  function draw() {
+    app.innerHTML = `
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <strong>Store walk</strong><span id="status" class="muted">Saved</span>
+        </div>
+        <label>Store name</label><input data-meta="storeName" value="${esc(current.storeName)}">
+        <div class="row">
+          <div class="grow"><label>Store manager</label><input data-meta="managerName" value="${esc(current.managerName)}"></div>
+          <div class="grow"><label>Regional manager</label><input data-meta="rmName" value="${esc(current.rmName)}"></div>
+          <div class="grow"><label>Date</label><input data-meta="date" type="date" value="${esc(current.date)}"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0">Add finding</h3>
+        <label>Photos</label>
+        <input id="f-photos" type="file" accept="image/*" capture="environment" multiple>
+        <div id="f-thumbs" class="thumbs"></div>
+        <label>Comment</label>
+        <textarea id="f-comment" placeholder="What did you see?"></textarea>
+        <div class="row">
+          <div class="grow"><label>Agreed owner</label><input id="f-owner" placeholder="Who will fix it"></div>
+          <div class="grow"><label>Due date</label><input id="f-due" type="date"></div>
+        </div>
+        <div class="row" style="margin-top:12px"><button id="f-add">Add finding</button></div>
+      </div>
+
+      <h3>Findings (${current.findings.length})</h3>
+      ${current.findings.map(findingCard).join('') || '<p class="muted">No findings yet.</p>'}
+
+      <div class="card row">
+        <button id="send" class="ghost">Send to store manager</button>
+        <a class="link noprint" href="#/report/${current.id}"><button>Generate report</button></a>
+      </div>
+      <p class="muted">Store manager link: <code>${storeLink()}</code></p>`;
+
+    $('#f-photos').onchange = async e => {
+      const files = [...e.target.files];
+      e.target.value = '';
+      pending.photos.push(...await compressAll(files));
+      renderThumbs();
+    };
+
+    $('#f-add').onclick = () => {
+      const comment = $('#f-comment').value.trim();
+      if (!comment && !pending.photos.length) return alert('Add a photo or a comment');
+      current.findings.push({
+        id: uid(),
+        photos: pending.photos,
+        comment,
+        owner: $('#f-owner').value.trim(),
+        due: $('#f-due').value,
+        done: false,
+        fixPhotos: [],
+        storeNote: '',
+        doneAt: null
+      });
+      pending = { photos: [] };
+      queueSave();
+      draw();
+    };
+
+    $('#send').onclick = async () => {
+      if (!current.findings.length) return alert('Add at least one finding first');
+      current.status = 'sent';
+      await flush();
+      draw();
+      alert('Sent. Share this link with the store manager:\n' + storeLink());
+    };
+
+    renderThumbs();
+  }
+
+  draw();
+}
+
+/* ---------- Store manager view ---------- */
+async function storeView(id) {
+  let w;
+  try { w = await api.get(id); }
+  catch (e) { app.innerHTML = '<p>Walk not found.</p>'; return; }
+
+  const save = async () => {
+    try { w = await api.save(w); }
+    catch (e) { alert('Save failed: ' + e.message); }
+  };
+
+  function draw() {
+    const locked = w.status === 'submitted';
+    const doneCount = w.findings.filter(f => f.done).length;
+    app.innerHTML = `
+      <div class="card">
+        <h2 style="margin-top:0">${esc(w.storeName)}</h2>
+        <div class="muted">${esc(w.date)} · Walk by ${esc(w.rmName)}</div>
+        <p>${doneCount} of ${w.findings.length} actions completed.</p>
+        ${locked ? `<span class="pill done">Submitted ${new Date(w.submittedAt).toLocaleString()}</span>` : ''}
+      </div>
+      ${w.findings.map((f, i) => `
+        <div class="card">
+          <strong>#${i + 1}</strong>
+          <div class="muted">Owner: ${esc(f.owner) || '—'} · Due: ${esc(f.due) || '—'}</div>
+          <div class="thumbs">${f.photos.map(p => `<img src="${p}" alt="Finding photo">`).join('')}</div>
+          <p>${esc(f.comment)}</p>
+          <label class="row" style="color:var(--ink);font-size:15px">
+            <input type="checkbox" data-done="${f.id}" ${f.done ? 'checked' : ''} ${locked ? 'disabled' : ''}> Completed
+          </label>
+          <label>Photos of the fix</label>
+          ${locked ? '' : `<input type="file" accept="image/*" capture="environment" multiple data-fix="${f.id}">`}
+          <div class="thumbs">${f.fixPhotos.map(p => `<img src="${p}" alt="Fix photo">`).join('')}</div>
+          <label>Note</label>
+          <textarea data-note="${f.id}" ${locked ? 'disabled' : ''}>${esc(f.storeNote)}</textarea>
+        </div>`).join('')}
+      ${locked ? '' : `
+        <div class="card row">
+          <button id="submit">Submit walk</button>
+          <span class="muted">This sends the walk back to your regional manager.</span>
+        </div>`}`;
+
+    if (!locked) $('#submit').onclick = async () => {
+      const missing = w.findings.filter(f => !f.done).length;
+      if (missing && !confirm(`${missing} item(s) are not ticked off. Submit anyway?`)) return;
+      w.status = 'submitted';
+      w.submittedAt = new Date().toISOString();
+      await save();
+      draw();
+    };
+  }
+
+  app.onchange = async e => {
+    const t = e.target;
+    if (t.dataset.done) {
+      const f = w.findings.find(x => x.id === t.dataset.done);
+      f.done = t.checked;
+      f.doneAt = t.checked ? new Date().toISOString() : null;
+      await save();
+      draw();
+    } else if (t.dataset.note) {
+      w.findings.find(x => x.id === t.dataset.note).storeNote = t.value;
+      await save();
+    } else if (t.dataset.fix) {
+      const f = w.findings.find(x => x.id === t.dataset.fix);
+      f.fixPhotos.push(...await compressAll([...t.files]));
+      t.value = '';
+      await save();
+      draw();
+    }
+  };
+
+  draw();
+}
+
+/* ---------- Printable report ---------- */
+async function report(id) {
+  let w;
+  try { w = await api.get(id); }
+  catch (e) { app.innerHTML = '<p>Walk not found.</p>'; return; }
+
+  const todayStr = today();
+  const done = w.findings.filter(f => f.done).length;
+  const open = w.findings.length - done;
+
+  app.innerHTML = `
+    <div class="row noprint" style="margin-bottom:12px">
+      <a class="link" href="#/walk/${w.id}">← Back to walk</a>
+      <span class="grow"></span>
+      <button onclick="window.print()">Print / Save as PDF</button>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0">Store Walk Report</h2>
+      <p><strong>${esc(w.storeName)}</strong><br>
+        Store manager: ${esc(w.managerName) || '—'}<br>
+        Regional manager: ${esc(w.rmName) || '—'}<br>
+        Walk date: ${esc(w.date)}${w.submittedAt ? `<br>Store submitted: ${new Date(w.submittedAt).toLocaleString()}` : ''}</p>
+      <p class="muted">${w.findings.length} findings · ${done} completed · ${open} open</p>
+      ${w.findings.length ? `
+      <table>
+        <thead><tr><th>#</th><th>Photos</th><th>Finding</th><th>Agreed owner</th><th>Timeline</th><th>Status</th><th>Store response</th></tr></thead>
+        <tbody>
+          ${w.findings.map((f, i) => {
+            const overdue = !f.done && f.due && f.due < todayStr;
+            const status = f.done ? '<span class="pill done">Completed</span>'
+              : overdue ? '<span class="pill overdue">Overdue</span>'
+              : '<span class="pill open">Open</span>';
+            return `
+            <tr>
+              <td>${i + 1}</td>
+              <td>${f.photos.map(p => `<img src="${p}" alt="">`).join('')}</td>
+              <td>${esc(f.comment)}</td>
+              <td>${esc(f.owner) || '—'}</td>
+              <td>${esc(f.due) || '—'}</td>
+              <td>${status}</td>
+              <td>${f.done ? esc(f.storeNote) || '—' : '—'}${f.fixPhotos.map(p => `<img src="${p}" alt="">`).join('')}</td>
+            </tr>`;
+          }).join('')}
+        </tbody>
+      </table>` : '<p class="muted">No findings recorded.</p>'}
+    </div>`;
+}
+
+route();
+</script>
+</body>
+</html>
